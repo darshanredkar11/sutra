@@ -285,7 +285,21 @@ pub fn cyclomatic_complexity(cfg: &Cfg) -> usize {
         .filter(|(target, _)| reachable.contains(&target.0))
         .count();
 
-    (edge_count as isize - reachable.len() as isize + 2).max(1) as usize
+    // The CFG retains separate normal and exceptional exits for analysis.
+    // Use a virtual common sink for the McCabe calculation so that a branch
+    // whose arms terminate at different exits still contributes one path.
+    let reachable_exit_count = [
+        cfg.normal_exit.0,
+        cfg.exceptional_exit.0,
+    ]
+    .iter()
+    .filter(|exit| reachable.contains(exit))
+    .count();
+    let virtual_sink_nodes = usize::from(reachable_exit_count > 0);
+    let augmented_edges = edge_count + reachable_exit_count;
+    let augmented_nodes = reachable.len() + virtual_sink_nodes;
+
+    (augmented_edges as isize - augmented_nodes as isize + 2).max(1) as usize
 }
 
 /// Return the maximum cyclomatic complexity across module initialization and
@@ -453,6 +467,22 @@ mod tests {
             .expect("conditional branch block");
         assert!(branch.edges.iter().any(|(_, edge)| matches!(edge, EdgeKind::True)));
         assert!(branch.edges.iter().any(|(_, edge)| matches!(edge, EdgeKind::False)));
+        assert_eq!(cyclomatic_complexity(&cfg), 2);
+    }
+
+    #[test]
+    fn branch_to_normal_and_exceptional_exit_counts_as_decision() {
+        let cfg = build_cfg(&[conditional(
+            vec![IrNode::Raise {
+                value: None,
+                line: 2,
+            }],
+            vec![IrNode::Return {
+                value: None,
+                line: 3,
+            }],
+        )]);
+        assert_valid(&cfg);
         assert_eq!(cyclomatic_complexity(&cfg), 2);
     }
 
