@@ -160,7 +160,7 @@ impl Scanner {
         if self.config.complexity {
             let analyzer = ComplexityAnalyzer;
             let f = analyzer.analyze(&nodes, &graphs, &path_str);
-            metrics.cyclomatic_max = crate::graph::cfg::cyclomatic_complexity_from_ir(&nodes);
+            metrics.cyclomatic_max = crate::graph::cfg::max_cyclomatic_complexity(\n                &graphs.cfg,\n                &graphs.function_cfgs,\n            );
             metrics.cognitive_max = crate::graph::cfg::cognitive_complexity(&nodes);
             metrics.nesting_depth_max = crate::graph::cfg::nesting_depth(&nodes);
             findings.extend(f);
