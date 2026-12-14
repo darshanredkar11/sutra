@@ -29,22 +29,24 @@ fn find_block_end(lines: &[&str], start_idx: usize) -> usize {
     lines.len().saturating_sub(1)
 }
 
-/// Whether the block spanning `lines[start_idx..=end_idx]` contains a
-/// control-flow terminator (`return`, `continue`, `break`, `panic!`,
-/// `bail!`, or a bare `Err(...)` tail expression) -- the signature of a
-/// Rust guard clause (`if cond { return Err(..); }`) that doesn't need a
-/// matching `else` because the `if` branch exits the function.
+/// Whether the block contains an operation that exits the current function.
+/// Loop-local `break` and `continue` are deliberately excluded: they do not
+/// terminate the function and are not yet represented as dedicated IR nodes.
 fn block_has_terminator(lines: &[&str], start_idx: usize, end_idx: usize) -> bool {
     let end = end_idx.min(lines.len().saturating_sub(1));
     lines[start_idx..=end].iter().any(|l| {
         let t = l.trim();
         t.starts_with("return")
-            || t.starts_with("continue")
-            || t.starts_with("break")
             || t.contains("panic!(")
             || t.contains("bail!(")
             || t.starts_with("Err(")
     })
+}
+
+/// Explicit panic macros transfer control to the exceptional exit.
+fn block_has_panic(lines: &[&str], start_idx: usize, end_idx: usize) -> bool {
+    let end = end_idx.min(lines.len().saturating_sub(1));
+    lines[start_idx..=end].iter().any(|l| l.contains("panic!("))
 }
 
 /// Strip a leading keyword (`if`, `match`, `} else if`, `}else if`, ...)
@@ -84,7 +86,11 @@ fn attach_else(body: &mut [IrNode], line: usize) {
 fn push_conditional(body: &mut Vec<IrNode>, lines: &[&str], j: usize, condition: String, line: usize) {
     let end_idx = find_block_end(lines, j);
     let then_branch = if block_has_terminator(lines, j, end_idx) {
-        vec![IrNode::Return { value: None, line }]
+        if block_has_panic(lines, j, end_idx) {
+            vec![IrNode::Raise { value: None, line }]
+        } else {
+            vec![IrNode::Return { value: None, line }]
+        }
     } else {
         vec![]
     };
@@ -282,6 +288,17 @@ mod tests {
         let conds = conditionals(body);
         let IrNode::Conditional { condition, .. } = conds[0] else { unreachable!() };
         assert!(!condition.starts_with("if "), "condition retained the keyword: {condition:?}");
+    }
+
+    #[test]
+    fn test_panic_guard_clause_becomes_exceptional_exit_ir() {
+        let src = "fn f(x: bool) {\\n    if x {\\n        panic!(\\"failure\\");\\n    }\\n}\\n";
+        let nodes = RustParser::parse(src);
+        let IrNode::Function { body, .. } = &nodes[0] else { panic!("expected function") };
+        let IrNode::Conditional { then_branch, .. } = body.iter()
+            .find(|node| matches!(node, IrNode::Conditional { .. }))
+            .expect("conditional") else { unreachable!() };
+        assert!(matches!(then_branch.first(), Some(IrNode::Raise { .. })));
     }
 
     #[test]
