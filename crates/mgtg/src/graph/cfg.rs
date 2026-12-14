@@ -325,7 +325,7 @@ pub fn cyclomatic_complexity(cfg: &Cfg) -> usize {
     .iter()
     .filter(|exit| reachable.contains(exit))
     .count();
-    let virtual_sink_nodes = usize::from(reachable_exit_count > 0);
+    let virtual_sink_nodes = if reachable_exit_count > 0 { 1 } else { 0 };
     let augmented_edges = edge_count + reachable_exit_count;
     let augmented_nodes = reachable.len() + virtual_sink_nodes;
 
