@@ -14,6 +14,7 @@ pub enum EdgeKind {
     False,
     Unconditional,
     BackEdge,
+    Exceptional,
 }
 
 #[derive(Debug, Clone)]
@@ -25,12 +26,19 @@ pub struct Block {
 
 #[derive(Debug, Clone)]
 pub struct Cfg {
+    /// Human-readable identity of the module, function, or closure scope.
+    pub scope: String,
     pub blocks: Vec<Block>,
     pub entry: BbId,
+    pub normal_exit: BbId,
+    pub exceptional_exit: BbId,
 }
 
 pub struct Graphs {
+    /// CFG for statements evaluated at module initialization time.
     pub cfg: Cfg,
+    /// Independent CFG for each discovered function and closure.
+    pub function_cfgs: Vec<Cfg>,
     pub def_use: dataflow::DefUse,
     pub ref_graph: refgraph::RefGraph,
 }
