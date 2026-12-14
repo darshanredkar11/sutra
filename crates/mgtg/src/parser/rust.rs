@@ -182,7 +182,9 @@ impl Parser for RustParser {
                         } else if l.starts_with("while ") || l.starts_with("} while ") {
                             LoopKind::While
                         } else {
-                            LoopKind::DoWhile
+                            // Rust's `loop { ... }` has no condition or normal
+                            // fall-through; it is not a do-while loop.
+                            LoopKind::Infinite
                         };
                         body.push(IrNode::Loop {
                             kind,
@@ -224,7 +226,7 @@ impl Parser for RustParser {
                     nodes.push(IrNode::Loop {
                         kind: if trimmed.starts_with("for ") { LoopKind::For }
                               else if trimmed.starts_with("while ") { LoopKind::While }
-                              else { LoopKind::DoWhile },
+                              else { LoopKind::Infinite },
                         condition: trimmed.to_string(),
                         body: vec![],
                         line: line_num,
@@ -280,6 +282,16 @@ mod tests {
         let conds = conditionals(body);
         let IrNode::Conditional { condition, .. } = conds[0] else { unreachable!() };
         assert!(!condition.starts_with("if "), "condition retained the keyword: {condition:?}");
+    }
+
+    #[test]
+    fn test_rust_loop_is_marked_unconditional() {
+        let nodes = RustParser::parse("fn f() {\\n    loop {\\n        work();\\n    }\\n}\\n");
+        let IrNode::Function { body, .. } = &nodes[0] else { panic!("expected function") };
+        let loop_node = body.iter().find(|node| matches!(node, IrNode::Loop { .. }))
+            .expect("loop node");
+        let IrNode::Loop { kind, .. } = loop_node else { unreachable!() };
+        assert_eq!(*kind, LoopKind::Infinite);
     }
 
     #[test]
