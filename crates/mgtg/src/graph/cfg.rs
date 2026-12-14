@@ -64,6 +64,8 @@ struct CfgBuilder {
     entry: BbId,
     normal_exit: BbId,
     exceptional_exit: BbId,
+    /// (break target, continue target) for the innermost active loop.
+    loop_stack: Vec<(BbId, BbId)>,
 }
 
 impl CfgBuilder {
@@ -74,6 +76,7 @@ impl CfgBuilder {
             entry: BbId(0),
             normal_exit: BbId(0),
             exceptional_exit: BbId(0),
+            loop_stack: Vec::new(),
         };
         builder.entry = builder.add_block();
         builder.normal_exit = builder.add_block();
@@ -189,9 +192,11 @@ impl CfgBuilder {
                         LoopKind::Infinite => {
                             self.add_edge(&predecessor, &header, EdgeKind::Unconditional);
                             self.add_edge(&header, &body_entry, EdgeKind::Unconditional);
-                            if let Some(tail) =
-                                self.compile_sequence(body, Some(body_entry.clone()))
-                            {
+                            self.loop_stack.push((after.clone(), header.clone()));
+                            let body_tail =
+                                self.compile_sequence(body, Some(body_entry.clone()));
+                            self.loop_stack.pop();
+                            if let Some(tail) = body_tail {
                                 self.add_edge(&tail, &header, EdgeKind::BackEdge);
                             }
                             // The continuation is intentionally disconnected:
@@ -204,9 +209,11 @@ impl CfgBuilder {
                                 &body_entry,
                                 EdgeKind::Unconditional,
                             );
-                            if let Some(tail) =
-                                self.compile_sequence(body, Some(body_entry.clone()))
-                            {
+                            self.loop_stack.push((after.clone(), header.clone()));
+                            let body_tail =
+                                self.compile_sequence(body, Some(body_entry.clone()));
+                            self.loop_stack.pop();
+                            if let Some(tail) = body_tail {
                                 self.add_edge(&tail, &header, EdgeKind::Unconditional);
                             }
                             // The condition is evaluated after the first body
@@ -219,9 +226,11 @@ impl CfgBuilder {
                             self.add_edge(&predecessor, &header, EdgeKind::Unconditional);
                             self.add_edge(&header, &body_entry, EdgeKind::True);
                             self.add_edge(&header, &after, EdgeKind::False);
-                            if let Some(tail) =
-                                self.compile_sequence(body, Some(body_entry.clone()))
-                            {
+                            self.loop_stack.push((after.clone(), header.clone()));
+                            let body_tail =
+                                self.compile_sequence(body, Some(body_entry.clone()));
+                            self.loop_stack.pop();
+                            if let Some(tail) = body_tail {
                                 self.add_edge(&tail, &header, EdgeKind::BackEdge);
                             }
                             current = Some(after);
@@ -241,6 +250,27 @@ impl CfgBuilder {
                     let exceptional_exit = self.exceptional_exit.clone();
                     self.add_edge(&block, &exceptional_exit, EdgeKind::Exceptional);
                     current = None;
+                }
+                IrNode::Unresolved { text, .. } => {
+                    let transfer = text.trim().trim_end_matches(';').trim();
+                    if let Some((break_target, continue_target)) =
+                        self.loop_stack.last().cloned()
+                    {
+                        if transfer == "break" || transfer == "continue" {
+                            let block = current.take().unwrap_or_else(|| self.add_block());
+                            self.append_node(&block, node.clone());
+                            if transfer == "break" {
+                                self.add_edge(&block, &break_target, EdgeKind::Unconditional);
+                            } else {
+                                self.add_edge(&block, &continue_target, EdgeKind::BackEdge);
+                            }
+                            current = None;
+                            continue;
+                        }
+                    }
+                    let block = current.take().unwrap_or_else(|| self.add_block());
+                    self.append_node(&block, node.clone());
+                    current = Some(block);
                 }
                 _ => {
                     let block = current.take().unwrap_or_else(|| self.add_block());
@@ -559,6 +589,50 @@ mod tests {
             block.edges.iter().any(|(_, edge)| matches!(edge, EdgeKind::BackEdge))
         }));
         assert_eq!(cyclomatic_complexity(&cfg), 2);
+    }
+
+    #[test]
+    fn break_exits_the_innermost_loop() {
+        let cfg = build_cfg(&[IrNode::Loop {
+            kind: LoopKind::Infinite,
+            condition: String::new(),
+            body: vec![IrNode::Unresolved {
+                text: "break;".to_string(),
+                line: 2,
+            }],
+            line: 1,
+        }]);
+        assert_valid(&cfg);
+        let break_block = cfg.blocks.iter().find(|block| {
+            block.nodes.iter().any(|node| {
+                matches!(node, IrNode::Unresolved { text, .. } if text.trim() == "break;")
+            })
+        }).expect("break block");
+        assert!(break_block.edges.iter().any(|(target, _)| {
+            cfg.blocks[target.0].edges.iter().any(|(exit, _)| *exit == cfg.normal_exit)
+        }));
+    }
+
+    #[test]
+    fn continue_returns_to_the_loop_header() {
+        let cfg = build_cfg(&[IrNode::Loop {
+            kind: LoopKind::While,
+            condition: "again".to_string(),
+            body: vec![IrNode::Unresolved {
+                text: "continue".to_string(),
+                line: 2,
+            }],
+            line: 1,
+        }]);
+        assert_valid(&cfg);
+        let continue_block = cfg.blocks.iter().find(|block| {
+            block.nodes.iter().any(|node| {
+                matches!(node, IrNode::Unresolved { text, .. } if text.trim() == "continue")
+            })
+        }).expect("continue block");
+        assert!(continue_block.edges.iter().any(|(_, edge)| {
+            matches!(edge, EdgeKind::BackEdge)
+        }));
     }
 
     #[test]
