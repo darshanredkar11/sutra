@@ -5,6 +5,8 @@ pub enum LoopKind {
     For,
     While,
     DoWhile,
+    /// Unconditional loop (for example Rust's `loop { ... }`).
+    Infinite,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
