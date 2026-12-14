@@ -1,15 +1,15 @@
 use crate::analysis::Analyzer;
 use crate::findings::finding_id;
-use crate::graph::cfg::{cognitive_complexity, cyclomatic_complexity_from_ir, nesting_depth};
+use crate::graph::cfg::{cognitive_complexity, max_cyclomatic_complexity, nesting_depth};
 use crate::graph::Graphs;
 use crate::ir::{Finding, IrNode};
 
 pub struct ComplexityAnalyzer;
 
 impl Analyzer for ComplexityAnalyzer {
-    fn analyze(&self, nodes: &[IrNode], _graphs: &Graphs, file: &str) -> Vec<Finding> {
+    fn analyze(&self, nodes: &[IrNode], graphs: &Graphs, file: &str) -> Vec<Finding> {
         let mut findings = Vec::new();
-        let cc = cyclomatic_complexity_from_ir(nodes);
+        let cc = max_cyclomatic_complexity(&graphs.cfg, &graphs.function_cfgs);
         let nc = nesting_depth(nodes);
         let cog = cognitive_complexity(nodes);
 
