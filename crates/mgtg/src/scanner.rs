@@ -10,8 +10,16 @@ use crate::analysis::memory::MemoryAnalyzer;
 use crate::analysis::Analyzer;
 use crate::config::{Config, SeverityFilter};
 use crate::findings::{compute_health_score, count_severities};
-use crate::graph::{cfg::{build_cfg, build_function_cfgs}, dataflow::build_def_use, refgraph::build_ref_graph, Graphs};
-use crate::ir::{AnalysisFile, AnalysisResult, AllocSite, AnalysisSummary, Finding, FuncSignature, IrNode, Metrics};
+use crate::graph::{
+    cfg::{build_cfg, build_function_cfgs},
+    dataflow::build_def_use,
+    refgraph::build_ref_graph,
+    Graphs,
+};
+use crate::ir::{
+    AnalysisFile, AnalysisResult, AllocSite, AnalysisSummary, Finding, FuncSignature, IrNode,
+    Metrics,
+};
 use crate::output::{format_json, format_pretty, format_quiet};
 use crate::parser;
 
