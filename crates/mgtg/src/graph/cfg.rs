@@ -288,6 +288,16 @@ pub fn cyclomatic_complexity(cfg: &Cfg) -> usize {
     (edge_count as isize - reachable.len() as isize + 2).max(1) as usize
 }
 
+/// Return the maximum cyclomatic complexity across module initialization and
+/// all independently built function/closure CFGs.
+pub fn max_cyclomatic_complexity(module_cfg: &Cfg, function_cfgs: &[Cfg]) -> usize {
+    std::iter::once(module_cfg)
+        .chain(function_cfgs.iter())
+        .map(cyclomatic_complexity)
+        .max()
+        .unwrap_or(1)
+}
+
 /// Compute cyclomatic complexity directly from the IR tree.
 ///
 /// This remains available for compatibility while CFG-backed metrics are
@@ -444,6 +454,26 @@ mod tests {
         assert!(branch.edges.iter().any(|(_, edge)| matches!(edge, EdgeKind::True)));
         assert!(branch.edges.iter().any(|(_, edge)| matches!(edge, EdgeKind::False)));
         assert_eq!(cyclomatic_complexity(&cfg), 2);
+    }
+
+    #[test]
+    fn maximum_complexity_is_computed_per_callable_scope() {
+        let module = build_cfg(&[]);
+        let functions = build_function_cfgs(&[
+            IrNode::Function {
+                name: "simple".to_string(),
+                params: Vec::new(),
+                body: Vec::new(),
+                line: 1,
+            },
+            IrNode::Function {
+                name: "branching".to_string(),
+                params: Vec::new(),
+                body: vec![conditional(Vec::new(), Vec::new())],
+                line: 2,
+            },
+        ]);
+        assert_eq!(max_cyclomatic_complexity(&module, &functions), 2);
     }
 
     #[test]
