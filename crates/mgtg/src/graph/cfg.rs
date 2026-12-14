@@ -101,7 +101,8 @@ impl CfgBuilder {
 
     fn finish(mut self, nodes: &[IrNode]) -> Cfg {
         if let Some(tail) = self.compile_sequence(nodes, Some(self.entry.clone())) {
-            self.add_edge(&tail, &self.normal_exit.clone(), EdgeKind::Unconditional);
+            let normal_exit = self.normal_exit.clone();
+            self.add_edge(&tail, &normal_exit, EdgeKind::Unconditional);
         }
 
         Cfg {
@@ -230,21 +231,15 @@ impl CfgBuilder {
                 IrNode::Return { .. } => {
                     let block = current.take().unwrap_or_else(|| self.add_block());
                     self.append_node(&block, node.clone());
-                    self.add_edge(
-                        &block,
-                        &self.normal_exit.clone(),
-                        EdgeKind::Unconditional,
-                    );
+                    let normal_exit = self.normal_exit.clone();
+                    self.add_edge(&block, &normal_exit, EdgeKind::Unconditional);
                     current = None;
                 }
                 IrNode::Raise { .. } => {
                     let block = current.take().unwrap_or_else(|| self.add_block());
                     self.append_node(&block, node.clone());
-                    self.add_edge(
-                        &block,
-                        &self.exceptional_exit.clone(),
-                        EdgeKind::Exceptional,
-                    );
+                    let exceptional_exit = self.exceptional_exit.clone();
+                    self.add_edge(&block, &exceptional_exit, EdgeKind::Exceptional);
                     current = None;
                 }
                 _ => {
@@ -468,6 +463,40 @@ mod tests {
         }));
         assert!(cfg.blocks.iter().any(|block| {
             block.edges.iter().any(|(_, edge)| matches!(edge, EdgeKind::False))
+        }));
+        assert_eq!(cyclomatic_complexity(&cfg), 2);
+    }
+
+    #[test]
+    fn do_while_executes_body_before_testing_and_back_edges_to_body() {
+        let cfg = build_cfg(&[IrNode::Loop {
+            kind: LoopKind::DoWhile,
+            condition: "again".to_string(),
+            body: vec![IrNode::Unresolved {
+                text: "work()".to_string(),
+                line: 2,
+            }],
+            line: 1,
+        }]);
+        assert_valid(&cfg);
+        let reachable: HashSet<usize> = {
+            let mut seen = HashSet::new();
+            let mut pending = vec![cfg.entry.0];
+            while let Some(id) = pending.pop() {
+                if seen.insert(id) {
+                    if let Some(block) = cfg.blocks.get(id) {
+                        pending.extend(block.edges.iter().map(|(target, _)| target.0));
+                    }
+                }
+            }
+            seen
+        };
+        let entry_block = &cfg.blocks[cfg.entry.0];
+        assert_eq!(entry_block.edges.len(), 1);
+        let first_target = entry_block.edges[0].0.0;
+        assert!(reachable.contains(&first_target));
+        assert!(cfg.blocks.iter().any(|block| {
+            block.edges.iter().any(|(_, edge)| matches!(edge, EdgeKind::BackEdge))
         }));
         assert_eq!(cyclomatic_complexity(&cfg), 2);
     }
