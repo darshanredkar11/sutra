@@ -10,7 +10,7 @@ use crate::analysis::memory::MemoryAnalyzer;
 use crate::analysis::Analyzer;
 use crate::config::{Config, SeverityFilter};
 use crate::findings::{compute_health_score, count_severities};
-use crate::graph::{cfg::build_cfg, dataflow::build_def_use, refgraph::build_ref_graph, Graphs};
+use crate::graph::{cfg::{build_cfg, build_function_cfgs}, dataflow::build_def_use, refgraph::build_ref_graph, Graphs};
 use crate::ir::{AnalysisFile, AnalysisResult, AllocSite, AnalysisSummary, Finding, FuncSignature, IrNode, Metrics};
 use crate::output::{format_json, format_pretty, format_quiet};
 use crate::parser;
@@ -143,10 +143,12 @@ impl Scanner {
 
         // Build graphs
         let cfg = build_cfg(&nodes);
+        let function_cfgs = build_function_cfgs(&nodes);
         let def_use = build_def_use(&nodes);
         let ref_graph = build_ref_graph(&nodes);
         let graphs = Graphs {
             cfg,
+            function_cfgs,
             def_use,
             ref_graph,
         };
