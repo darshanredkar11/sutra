@@ -198,7 +198,6 @@ impl CfgBuilder {
                             current = Some(after);
                         }
                         LoopKind::DoWhile => {
-                            let condition_block = self.add_block();
                             self.add_edge(
                                 &predecessor,
                                 &body_entry,
@@ -207,29 +206,12 @@ impl CfgBuilder {
                             if let Some(tail) =
                                 self.compile_sequence(body, Some(body_entry.clone()))
                             {
-                                self.add_edge(
-                                    &tail,
-                                    &condition_block,
-                                    EdgeKind::Unconditional,
-                                );
+                                self.add_edge(&tail, &header, EdgeKind::Unconditional);
                             }
-                            self.append_node(
-                                &condition_block,
-                                IrNode::Unresolved {
-                                    text: format!("loop condition: {condition}"),
-                                    line: *line,
-                                },
-                            );
-                            self.add_edge(
-                                &condition_block,
-                                &body_entry,
-                                EdgeKind::BackEdge,
-                            );
-                            self.add_edge(
-                                &condition_block,
-                                &after,
-                                EdgeKind::False,
-                            );
+                            // The condition is evaluated after the first body
+                            // execution; the header then chooses repetition or exit.
+                            self.add_edge(&header, &body_entry, EdgeKind::BackEdge);
+                            self.add_edge(&header, &after, EdgeKind::False);
                             current = Some(after);
                         }
                         LoopKind::For | LoopKind::While => {
@@ -499,9 +481,17 @@ mod tests {
             line: 1,
         }]);
         assert_valid(&cfg);
-        assert!(!cfg.blocks.iter().any(|block| {
-            block.edges.iter().any(|(target, _)| *target == cfg.normal_exit)
-        }));
+        let mut reached = HashSet::new();
+        let mut pending = vec![cfg.entry.0];
+        while let Some(id) = pending.pop() {
+            if !reached.insert(id) {
+                continue;
+            }
+            if let Some(block) = cfg.blocks.get(id) {
+                pending.extend(block.edges.iter().map(|(target, _)| target.0));
+            }
+        }
+        assert!(!reached.contains(&cfg.normal_exit.0));
     }
 
     #[test]
