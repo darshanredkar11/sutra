@@ -286,7 +286,7 @@ mod tests {
 
     #[test]
     fn test_rust_loop_is_marked_unconditional() {
-        let nodes = RustParser::parse("fn f() {\\n    loop {\\n        work();\\n    }\\n}\\n");
+        let nodes = RustParser::parse("fn f() {\n    loop {\n        work();\n    }\n}\n");
         let IrNode::Function { body, .. } = &nodes[0] else { panic!("expected function") };
         let loop_node = body.iter().find(|node| matches!(node, IrNode::Loop { .. }))
             .expect("loop node");
