@@ -292,7 +292,11 @@ mod tests {
 
     #[test]
     fn test_panic_guard_clause_becomes_exceptional_exit_ir() {
-        let src = "fn f(x: bool) {\\n    if x {\\n        panic!(\\"failure\\");\\n    }\\n}\\n";
+        let src = r#"fn f(x: bool) {
+    if x {
+        panic!("failure");
+    }
+}"#;
         let nodes = RustParser::parse(src);
         let IrNode::Function { body, .. } = &nodes[0] else { panic!("expected function") };
         let IrNode::Conditional { then_branch, .. } = body.iter()
