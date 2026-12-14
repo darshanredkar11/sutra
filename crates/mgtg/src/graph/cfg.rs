@@ -1,37 +1,320 @@
-use crate::graph::{BbId, Block, Cfg};
-use crate::ir::IrNode;
+use std::collections::{HashMap, HashSet};
 
-/// Build a simple CFG — currently a pass-through that collects all nodes.
-/// The real complexity analysis is computed directly from the IR tree.
+use crate::graph::{BbId, Block, Cfg, EdgeKind};
+use crate::ir::{IrNode, LoopKind};
+
+/// Build the control-flow graph for the module-level statements.
+///
+/// Function and closure bodies are deliberately excluded: each callable
+/// scope receives its own graph through build_function_cfgs.
 pub fn build_cfg(nodes: &[IrNode]) -> Cfg {
-    let mut all = Vec::new();
-    flatten_for_cfg(nodes, &mut all);
-
-    Cfg {
-        blocks: vec![Block {
-            id: BbId(0),
-            nodes: all,
-            edges: vec![],
-        }],
-        entry: BbId(0),
-    }
+    CfgBuilder::new("<module>".to_string()).finish(nodes)
 }
 
-fn flatten_for_cfg(nodes: &[IrNode], out: &mut Vec<IrNode>) {
-    for node in nodes {
-        match node {
-            IrNode::Function { body, .. } | IrNode::Closure { body, .. } => {
-                flatten_for_cfg(body, out);
-            }
-            other => {
-                out.push(other.clone());
+/// Build one independent CFG for every function and closure in the IR tree.
+///
+/// Nested functions are discovered recursively, but their operations are never
+/// inserted into the enclosing function's CFG.
+pub fn build_function_cfgs(nodes: &[IrNode]) -> Vec<Cfg> {
+    fn collect(nodes: &[IrNode], parent: &str, out: &mut Vec<Cfg>) {
+        for node in nodes {
+            match node {
+                IrNode::Function {
+                    name, body, line, ..
+                } => {
+                    let scope = if parent.is_empty() {
+                        format!("{name}@{line}")
+                    } else {
+                        format!("{parent}::{name}@{line}")
+                    };
+                    out.push(CfgBuilder::new(scope.clone()).finish(body));
+                    collect(body, &scope, out);
+                }
+                IrNode::Closure { body, line, .. } => {
+                    let scope = if parent.is_empty() {
+                        format!("<closure>@{line}")
+                    } else {
+                        format!("{parent}::<closure>@{line}")
+                    };
+                    out.push(CfgBuilder::new(scope.clone()).finish(body));
+                    collect(body, &scope, out);
+                }
+                IrNode::Conditional {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    collect(then_branch, parent, out);
+                    collect(else_branch, parent, out);
+                }
+                IrNode::Loop { body, .. } => collect(body, parent, out),
+                _ => {}
             }
         }
     }
+
+    let mut result = Vec::new();
+    collect(nodes, "", &mut result);
+    result
+}
+
+struct CfgBuilder {
+    scope: String,
+    blocks: Vec<Block>,
+    entry: BbId,
+    normal_exit: BbId,
+    exceptional_exit: BbId,
+}
+
+impl CfgBuilder {
+    fn new(scope: String) -> Self {
+        let mut builder = Self {
+            scope,
+            blocks: Vec::new(),
+            entry: BbId(0),
+            normal_exit: BbId(0),
+            exceptional_exit: BbId(0),
+        };
+        builder.entry = builder.add_block();
+        builder.normal_exit = builder.add_block();
+        builder.exceptional_exit = builder.add_block();
+        builder
+    }
+
+    fn add_block(&mut self) -> BbId {
+        let id = BbId(self.blocks.len());
+        self.blocks.push(Block {
+            id: id.clone(),
+            nodes: Vec::new(),
+            edges: Vec::new(),
+        });
+        id
+    }
+
+    fn add_edge(&mut self, from: &BbId, to: &BbId, kind: EdgeKind) {
+        self.blocks[from.0].edges.push((to.clone(), kind));
+    }
+
+    fn append_node(&mut self, block: &BbId, node: IrNode) {
+        self.blocks[block.0].nodes.push(node);
+    }
+
+    fn finish(mut self, nodes: &[IrNode]) -> Cfg {
+        if let Some(tail) = self.compile_sequence(nodes, Some(self.entry.clone())) {
+            self.add_edge(&tail, &self.normal_exit.clone(), EdgeKind::Unconditional);
+        }
+
+        Cfg {
+            scope: self.scope,
+            blocks: self.blocks,
+            entry: self.entry,
+            normal_exit: self.normal_exit,
+            exceptional_exit: self.exceptional_exit,
+        }
+    }
+
+    /// Lower a structured IR sequence into basic blocks.
+    ///
+    /// None means the preceding operation terminated the current path.
+    /// Subsequent IR is still represented in a disconnected block so that
+    /// unreachable source remains inspectable without becoming reachable.
+    fn compile_sequence(
+        &mut self,
+        nodes: &[IrNode],
+        mut current: Option<BbId>,
+    ) -> Option<BbId> {
+        for node in nodes {
+            match node {
+                IrNode::Function { .. } | IrNode::Closure { .. } => {
+                    // Callable scopes are compiled independently.
+                }
+                IrNode::Conditional {
+                    condition,
+                    then_branch,
+                    else_branch,
+                    line,
+                } => {
+                    let branch = current.take().unwrap_or_else(|| self.add_block());
+                    self.append_node(
+                        &branch,
+                        IrNode::Conditional {
+                            condition: condition.clone(),
+                            then_branch: Vec::new(),
+                            else_branch: Vec::new(),
+                            line: *line,
+                        },
+                    );
+
+                    let then_entry = self.add_block();
+                    let else_entry = self.add_block();
+                    let join = self.add_block();
+                    self.add_edge(&branch, &then_entry, EdgeKind::True);
+                    self.add_edge(&branch, &else_entry, EdgeKind::False);
+
+                    if let Some(tail) =
+                        self.compile_sequence(then_branch, Some(then_entry.clone()))
+                    {
+                        self.add_edge(&tail, &join, EdgeKind::Unconditional);
+                    }
+                    if let Some(tail) =
+                        self.compile_sequence(else_branch, Some(else_entry.clone()))
+                    {
+                        self.add_edge(&tail, &join, EdgeKind::Unconditional);
+                    }
+                    current = Some(join);
+                }
+                IrNode::Loop {
+                    kind,
+                    condition,
+                    body,
+                    line,
+                } => {
+                    let predecessor = current.take().unwrap_or_else(|| self.add_block());
+                    let header = self.add_block();
+                    let body_entry = self.add_block();
+                    let after = self.add_block();
+
+                    self.append_node(
+                        &header,
+                        IrNode::Loop {
+                            kind: kind.clone(),
+                            condition: condition.clone(),
+                            body: Vec::new(),
+                            line: *line,
+                        },
+                    );
+
+                    match kind {
+                        LoopKind::Infinite => {
+                            self.add_edge(&predecessor, &header, EdgeKind::Unconditional);
+                            self.add_edge(&header, &body_entry, EdgeKind::Unconditional);
+                            if let Some(tail) =
+                                self.compile_sequence(body, Some(body_entry.clone()))
+                            {
+                                self.add_edge(&tail, &header, EdgeKind::BackEdge);
+                            }
+                            // The continuation is intentionally disconnected:
+                            // an infinite loop has no normal fall-through edge.
+                            current = Some(after);
+                        }
+                        LoopKind::DoWhile => {
+                            let condition_block = self.add_block();
+                            self.add_edge(
+                                &predecessor,
+                                &body_entry,
+                                EdgeKind::Unconditional,
+                            );
+                            if let Some(tail) =
+                                self.compile_sequence(body, Some(body_entry.clone()))
+                            {
+                                self.add_edge(
+                                    &tail,
+                                    &condition_block,
+                                    EdgeKind::Unconditional,
+                                );
+                            }
+                            self.append_node(
+                                &condition_block,
+                                IrNode::Unresolved {
+                                    text: format!("loop condition: {condition}"),
+                                    line: *line,
+                                },
+                            );
+                            self.add_edge(
+                                &condition_block,
+                                &body_entry,
+                                EdgeKind::BackEdge,
+                            );
+                            self.add_edge(
+                                &condition_block,
+                                &after,
+                                EdgeKind::False,
+                            );
+                            current = Some(after);
+                        }
+                        LoopKind::For | LoopKind::While => {
+                            self.add_edge(&predecessor, &header, EdgeKind::Unconditional);
+                            self.add_edge(&header, &body_entry, EdgeKind::True);
+                            self.add_edge(&header, &after, EdgeKind::False);
+                            if let Some(tail) =
+                                self.compile_sequence(body, Some(body_entry.clone()))
+                            {
+                                self.add_edge(&tail, &header, EdgeKind::BackEdge);
+                            }
+                            current = Some(after);
+                        }
+                    }
+                }
+                IrNode::Return { .. } => {
+                    let block = current.take().unwrap_or_else(|| self.add_block());
+                    self.append_node(&block, node.clone());
+                    self.add_edge(
+                        &block,
+                        &self.normal_exit.clone(),
+                        EdgeKind::Unconditional,
+                    );
+                    current = None;
+                }
+                IrNode::Raise { .. } => {
+                    let block = current.take().unwrap_or_else(|| self.add_block());
+                    self.append_node(&block, node.clone());
+                    self.add_edge(
+                        &block,
+                        &self.exceptional_exit.clone(),
+                        EdgeKind::Exceptional,
+                    );
+                    current = None;
+                }
+                _ => {
+                    let block = current.take().unwrap_or_else(|| self.add_block());
+                    self.append_node(&block, node.clone());
+                    current = Some(block);
+                }
+            }
+        }
+        current
+    }
+}
+
+/// Compute cyclomatic complexity over blocks reachable from the CFG entry.
+///
+/// Reachability excludes disconnected synthetic exits and unreachable source
+/// blocks. For the reachable graph, M = E - N + 2 (one connected component).
+pub fn cyclomatic_complexity(cfg: &Cfg) -> usize {
+    let by_id: HashMap<usize, &Block> =
+        cfg.blocks.iter().map(|block| (block.id.0, block)).collect();
+    let mut reachable = HashSet::new();
+    let mut pending = vec![cfg.entry.0];
+
+    while let Some(id) = pending.pop() {
+        if !reachable.insert(id) {
+            continue;
+        }
+        if let Some(block) = by_id.get(&id) {
+            for (target, _) in &block.edges {
+                pending.push(target.0);
+            }
+        }
+    }
+
+    if reachable.is_empty() {
+        return 1;
+    }
+
+    let edge_count = reachable
+        .iter()
+        .filter_map(|id| by_id.get(id))
+        .flat_map(|block| block.edges.iter())
+        .filter(|(target, _)| reachable.contains(&target.0))
+        .count();
+
+    (edge_count as isize - reachable.len() as isize + 2).max(1) as usize
 }
 
 /// Compute cyclomatic complexity directly from the IR tree.
-/// M = 1 + number of branch points (conditionals + loops + functions)
+///
+/// This remains available for compatibility while CFG-backed metrics are
+/// validated. Each conditional and loop contributes one decision point.
 pub fn cyclomatic_complexity_from_ir(nodes: &[IrNode]) -> usize {
     fn walk(nodes: &[IrNode], count: &mut usize) {
         for node in nodes {
@@ -61,18 +344,7 @@ pub fn cyclomatic_complexity_from_ir(nodes: &[IrNode]) -> usize {
     count
 }
 
-/// Legacy: compute from CFG graph
-pub fn cyclomatic_complexity(cfg: &Cfg) -> usize {
-    let e = cfg.blocks.iter().map(|b| b.edges.len()).sum::<usize>();
-    let n = cfg.blocks.len();
-    if e >= n {
-        e - n + 2
-    } else {
-        1
-    }
-}
-
-/// Compute nesting depth from a tree of IR nodes
+/// Compute nesting depth from a tree of IR nodes.
 pub fn nesting_depth(nodes: &[IrNode]) -> usize {
     fn max_depth(nodes: &[IrNode], depth: usize) -> usize {
         let mut max = depth;
@@ -132,4 +404,170 @@ pub fn cognitive_complexity(nodes: &[IrNode]) -> usize {
         total
     }
     walk(nodes, 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{LoopKind, ResourceKind};
+
+    fn conditional(then_branch: Vec<IrNode>, else_branch: Vec<IrNode>) -> IrNode {
+        IrNode::Conditional {
+            condition: "ready".to_string(),
+            then_branch,
+            else_branch,
+            line: 1,
+        }
+    }
+
+    fn assert_valid(cfg: &Cfg) {
+        let ids: HashSet<usize> = cfg.blocks.iter().map(|block| block.id.0).collect();
+        assert!(ids.contains(&cfg.entry.0));
+        assert!(ids.contains(&cfg.normal_exit.0));
+        assert!(ids.contains(&cfg.exceptional_exit.0));
+
+        for block in &cfg.blocks {
+            for (target, _) in &block.edges {
+                assert!(
+                    ids.contains(&target.0),
+                    "block {} points to missing block {}",
+                    block.id.0,
+                    target.0
+                );
+            }
+        }
+
+        let normal_exit = &cfg.blocks[cfg.normal_exit.0];
+        let exceptional_exit = &cfg.blocks[cfg.exceptional_exit.0];
+        assert!(normal_exit.edges.is_empty());
+        assert!(exceptional_exit.edges.is_empty());
+    }
+
+    #[test]
+    fn straight_line_code_has_one_entry_to_exit_path() {
+        let nodes = vec![IrNode::Unresolved {
+            text: "work()".to_string(),
+            line: 1,
+        }];
+        let cfg = build_cfg(&nodes);
+        assert_valid(&cfg);
+        assert_eq!(cfg.blocks[cfg.entry.0].edges.len(), 1);
+        assert_eq!(cyclomatic_complexity(&cfg), 1);
+    }
+
+    #[test]
+    fn conditional_has_distinct_true_and_false_paths() {
+        let cfg = build_cfg(&[conditional(Vec::new(), Vec::new())]);
+        assert_valid(&cfg);
+        let branch = cfg
+            .blocks
+            .iter()
+            .find(|block| block.edges.iter().any(|(_, edge)| matches!(edge, EdgeKind::True)))
+            .expect("conditional branch block");
+        assert!(branch.edges.iter().any(|(_, edge)| matches!(edge, EdgeKind::True)));
+        assert!(branch.edges.iter().any(|(_, edge)| matches!(edge, EdgeKind::False)));
+        assert_eq!(cyclomatic_complexity(&cfg), 2);
+    }
+
+    #[test]
+    fn loop_has_a_back_edge_and_a_fallthrough_edge() {
+        let cfg = build_cfg(&[IrNode::Loop {
+            kind: LoopKind::While,
+            condition: "keep_running".to_string(),
+            body: vec![IrNode::Unresolved {
+                text: "work()".to_string(),
+                line: 2,
+            }],
+            line: 1,
+        }]);
+        assert_valid(&cfg);
+        assert!(cfg.blocks.iter().any(|block| {
+            block.edges.iter().any(|(_, edge)| matches!(edge, EdgeKind::BackEdge))
+        }));
+        assert!(cfg.blocks.iter().any(|block| {
+            block.edges.iter().any(|(_, edge)| matches!(edge, EdgeKind::False))
+        }));
+        assert_eq!(cyclomatic_complexity(&cfg), 2);
+    }
+
+    #[test]
+    fn infinite_loop_has_no_normal_fallthrough() {
+        let cfg = build_cfg(&[IrNode::Loop {
+            kind: LoopKind::Infinite,
+            condition: String::new(),
+            body: Vec::new(),
+            line: 1,
+        }]);
+        assert_valid(&cfg);
+        assert!(!cfg.blocks.iter().any(|block| {
+            block.edges.iter().any(|(target, _)| *target == cfg.normal_exit)
+        }));
+    }
+
+    #[test]
+    fn return_and_raise_reach_distinct_exits() {
+        let normal = build_cfg(&[IrNode::Return {
+            value: None,
+            line: 1,
+        }]);
+        assert_valid(&normal);
+        assert!(normal.blocks.iter().any(|block| {
+            block.edges.iter().any(|(target, _)| *target == normal.normal_exit)
+        }));
+
+        let exceptional = build_cfg(&[IrNode::Raise {
+            value: None,
+            line: 1,
+        }]);
+        assert_valid(&exceptional);
+        assert!(exceptional.blocks.iter().any(|block| {
+            block.edges.iter().any(|(target, edge)| {
+                *target == exceptional.exceptional_exit
+                    && matches!(edge, EdgeKind::Exceptional)
+            })
+        }));
+    }
+
+    #[test]
+    fn function_bodies_are_not_flattened_into_the_module_graph() {
+        let nodes = vec![IrNode::Function {
+            name: "work".to_string(),
+            params: Vec::new(),
+            body: vec![IrNode::Alloc {
+                target: "file".to_string(),
+                resource: ResourceKind::File,
+                line: 2,
+            }],
+            line: 1,
+        }];
+        let module_cfg = build_cfg(&nodes);
+        let functions = build_function_cfgs(&nodes);
+
+        assert!(module_cfg.blocks.iter().all(|block| block.nodes.is_empty()));
+        assert_eq!(functions.len(), 1);
+        assert_eq!(functions[0].scope, "work@1");
+        assert!(functions[0]
+            .blocks
+            .iter()
+            .any(|block| matches!(block.nodes.first(), Some(IrNode::Alloc { .. }))));
+    }
+
+    #[test]
+    fn nested_functions_receive_independent_graphs() {
+        let nodes = vec![IrNode::Function {
+            name: "outer".to_string(),
+            params: Vec::new(),
+            body: vec![IrNode::Function {
+                name: "inner".to_string(),
+                params: Vec::new(),
+                body: Vec::new(),
+                line: 2,
+            }],
+            line: 1,
+        }];
+        let functions = build_function_cfgs(&nodes);
+        assert_eq!(functions.len(), 2);
+        assert_eq!(functions[0].scope, "outer@1");
+        assert_eq!(functions[1].scope, "outer@1::inner@2");
+    }
 }
